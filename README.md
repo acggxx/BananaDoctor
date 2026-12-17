@@ -1,5 +1,11 @@
 # BananaDoctor · 系统卡修复
 
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/acggxx/BananaDoctor)](https://github.com/acggxx/BananaDoctor/releases)
+
+> 下载：到 [Releases](https://github.com/acggxx/BananaDoctor/releases) 获取最新版 `BananaDoctor.exe`（Windows x64 单文件，无需安装 Python）。
+
 BananaDoctor 是从 BananaClone 中拆分出来的 **系统卡修复** 独立工具，包含两个功能页签：
 
 1. **修复系统卡**：用原始系统区镜像（如 DiskGenius 备份出来的 `.img`）修复无法开机的 BananaOS TF 卡。
