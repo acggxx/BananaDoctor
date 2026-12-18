@@ -1,5 +1,6 @@
 # BananaDoctor · 系统卡修复
 
+**中文** | [English](README.en.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/acggxx/BananaDoctor)](https://github.com/acggxx/BananaDoctor/releases)
