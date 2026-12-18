@@ -13,6 +13,8 @@ BananaDoctor is a standalone **system card repair** tool split out of BananaClon
    Choose the raw system image → choose the target card → (optional) tick to also format the data partition → click "Start Repair".
 2. **Fix Primary GPT Header (new in v1.1.0, black-screen rescue)**: when the card shows partitions and files normally on a PC but the handheld black-screens on boot, inspect and fix the partition entry array pointer in the primary GPT header in one click (writes only the single LBA 1 sector; leaves partition table contents and all data untouched).
 
+> The UI is **bilingual (Chinese / English)**: it follows the browser language by default, and the **English / 中文** button in the top-right corner switches at any time and remembers the choice (static labels, dialogs, progress logs, GPT reports and error messages are all bilingual).
+
 ## When to Use
 
 - You backed up a working card as an `.img` with DiskGenius, then restored the image to another card and it no longer boots (the GPT is missing the `banana-data` partition).

@@ -18,6 +18,7 @@ import base64
 import ctypes
 import json
 import os
+import re as _re
 import struct
 import subprocess
 import sys
@@ -42,6 +43,241 @@ DATA_PART_NAME = "banana-data"
 DATA_LABEL = "BANANA"
 
 CREATE_NO_WINDOW = 0x08000000
+
+
+# --------------------------------------------------------------------------
+# English message translation (UI language via X-Banana-Lang header)
+# --------------------------------------------------------------------------
+
+_EN_EXACT = {
+    # phases / titles / statuses
+    "准备中": "Preparing",
+    "准备中…": "Preparing…",
+    "清理目标卡分区表": "Cleaning target partition table",
+    "正在写入引导与系统区": "Writing bootloader and system area",
+    "校验引导程序": "Verifying bootloader",
+    "重建分区表（新增/扩展 banana-data）": "Rebuilding partition table (new/extend banana-data)",
+    "刷新分区表": "Refreshing partition table",
+    "扩展数据分区（占满剩余容量）": "Extending data partition (fill remaining space)",
+    "格式化数据分区（exFAT）": "Formatting data partition (exFAT)",
+    "完成": "Done",
+    "读取主/备 GPT 并检查": "Reading primary/backup GPT and checking",
+    "写入修正后的主 GPT 头（LBA 1）": "Writing fixed primary GPT header (LBA 1)",
+    "回读校验": "Read-back verification",
+    "已取消": "Cancelled",
+    "失败": "Failed",
+    "修复系统卡 · 原始镜像": "Repair System Card · raw image",
+    "修复主 GPT 头 · 轻量": "Fix Primary GPT Header · light",
+    # static runtime messages
+    "引导程序检查：idbloader（RKNS）与 u-boot FIT（d00dfeed）均存在":
+        "Bootloader check: idbloader (RKNS) and u-boot FIT (d00dfeed) both present",
+    "已勾选强制格式化：数据分区将重新格式化为 exFAT，原有数据会被清除":
+        "Force format selected: the data partition will be reformatted as exFAT; existing data will be erased",
+    "原有数据分区内容已保留，文件系统仍为 exFAT":
+        "Existing data partition contents kept; filesystem remains exFAT",
+    "提示：修复后暂未识别到 exFAT 卷，如无法访问请重新插拔读卡器":
+        "Note: no exFAT volume detected yet after repair; replug the reader if the volume is not accessible",
+    "首次清理未成功，检查磁盘状态后重试…":
+        "First clean did not succeed; checking disk state and retrying…",
+    "警告：分区表已扩展到整卡，但文件系统扩展未确认成功，可在 Windows 磁盘管理中检查":
+        "Warning: the partition table was extended to the whole card, but the filesystem extension was not confirmed; check in Windows Disk Management",
+    "读取原始镜像文件失败": "Failed to read the raw image file",
+    "读取镜像文件失败（文件被截断？）": "Failed to read the image file (truncated?)",
+    "需要管理员权限": "Administrator rights required",
+    "主 GPT 头无需修复，未写入任何数据。": "The primary GPT header does not need repair; nothing was written.",
+    "全部完成": "All done",
+    "任务已取消": "Task cancelled",
+    "无法自动修复": "cannot be fixed automatically",
+    "未知错误": "unknown error",
+    "未知任务类型": "Unknown task type",
+    "请先选择原始镜像文件": "Select a raw image file first",
+    "请先选择原始系统镜像文件（.img）": "Select a raw system image file (.img) first",
+    "不能选择系统盘作为目标卡": "A system disk cannot be used as the target card",
+    "目标卡必须是 USB/SD 读卡器中的外置存储卡（不支持内置磁盘）":
+        "The target must be a removable card in a USB/SD reader (internal disks are not supported)",
+    "需要管理员权限，请点击右上角“以管理员身份重启”":
+        "Administrator rights required; click “Restart as Administrator” at the top right",
+    "已有任务正在运行，请等待完成或先取消":
+        "A task is already running; wait for it to finish or cancel it first",
+    "当前没有可自动修复的主 GPT 头问题":
+        "No automatically fixable primary GPT header issue at present",
+    "没有正在运行的任务": "No running task",
+    "无法请求管理员权限": "Unable to request administrator rights",
+    "目标卡容量太小，无法容纳数据分区（至少需要 1MB 数据空间）":
+        "Target card is too small for the data partition (at least 1 MB of data space is required)",
+    "目标卡容量太小，无法容纳系统区与数据分区（数据区至少需要 1 MB 空间）":
+        "Target card is too small for the system area and data partition (at least 1 MB of data space is required)",
+    "未找到 GPT 分区表（该磁盘可能不是 GPT 格式）":
+        "No GPT partition table found (this disk may not use GPT)",
+    "无效的 GPT 头（缺少 EFI PART 签名）": "Invalid GPT header (missing EFI PART signature)",
+    # GPT diagnosis messages
+    "LBA 1 未找到 GPT 头签名（EFI PART），不在本功能修复范围内，未做任何修改。":
+        "No GPT header signature (EFI PART) at LBA 1; this is outside what this tool can fix, so nothing was modified.",
+    "主 GPT 头（LBA 1）自身 CRC 校验失败，不在本功能修复范围内，未做任何修改。":
+        "The primary GPT header (LBA 1) itself fails its CRC check; this is outside what this tool can fix, so nothing was modified.",
+}
+
+_EN_RULES = [
+    # generic prefixes
+    (r"^错误：(.*)$", lambda m: "Error: " + _en_msg(m.group(1))),
+    (r"^诊断：(.*)$", lambda m: "Diagnosis: " + _en_msg(m.group(1))),
+    (r"^失败：(.*)$", lambda m: "Failed: " + _en_msg(m.group(1))),
+    (r"^PowerShell 执行失败: (.*)$", r"PowerShell failed: \1"),
+    # disk / gpt errors
+    (r"^找不到磁盘 (\S+)（可能已被拔出）$", r"Disk \1 not found (it may have been unplugged)"),
+    (r"^无法以写入方式打开磁盘 (\d+)：(.*?)。请确认以管理员身份运行，并关闭 DiskGenius、资源管理器窗口等占用该卡的软件。$",
+     r"Cannot open disk \1 for writing: \2. Run as Administrator and close apps using the card (DiskGenius, Explorer windows, etc.)."),
+    (r"^无法打开磁盘 (\d+)：(.*)$", r"Cannot open disk \1: \2"),
+    (r"^读取失败：偏移 (\d+) 处提前到达磁盘末尾$", r"Read failed: reached end of disk early at offset \1"),
+    (r"^写入失败：偏移 (\d+)（设备拒绝写入）$", r"Write failed at offset \1 (device refused the write)"),
+    (r"^GPT 头损坏（header size=(\d+)）$", r"Corrupt GPT header (header size=\1)"),
+    (r"^不支持的 GPT 参数（entries=(\d+), size=(\d+)）$", r"Unsupported GPT parameters (entries=\1, size=\2)"),
+    (r"^GPT 分区表校验失败（CRC 不匹配，已尝试 LBA (.*)）$", r"GPT partition array CRC check failed (tried LBA \1)"),
+    (r"^GPT 中未找到 (.*?) 分区$", r"Partition \1 not found in the GPT"),
+    (r"^GPT 分区表已满，无法新建 (.*?) 分区$", r"GPT partition table is full; cannot create partition \1"),
+    (r"^GPT 头长度异常（(\d+)）$", r"Unusual GPT header size (\1)"),
+    (r"^无效的分区表位置（LBA (.*)）$", r"Invalid partition array location (LBA \1)"),
+    (r"^原始镜像文件不存在：(.*)$", r"Raw image file does not exist: \1"),
+    (r"^不是有效的系统区镜像（文件只有 ([\d.]+) MB，至少需要 ([\d.]+) MB）$",
+     r"Not a valid system-area image (file is only \1 MB, at least \2 MB required)"),
+    (r"^原始镜像文件不完整（需要至少 ([\d.]+) MB，文件只有 ([\d.]+) MB）$",
+     r"Incomplete raw image file (at least \1 MB required, file has only \2 MB)"),
+    (r"^这不是 BananaOS 系统区镜像（缺少 boot / banana-root 分区，现有分区：(.*)）$",
+     r"Not a BananaOS system-area image (missing boot / banana-root partitions; found: \1)"),
+    (r"^镜像中未找到完整引导程序（idbloader：(.*?)，u-boot FIT：(.*?)），无法用于修复$",
+     lambda m: "Complete bootloader not found in the image (idbloader: %s, u-boot FIT: %s); cannot be used for repair" % (
+         {"存在": "present", "缺失": "missing"}.get(m.group(1), m.group(1)),
+         {"存在": "present", "缺失": "missing"}.get(m.group(2), m.group(2)))),
+    (r"^原始镜像文件不完整：系统区需要 ([\d.]+) MB，文件只有 ([\d.]+) MB$",
+     r"Incomplete raw image file: system area needs \1 MB, file has only \2 MB"),
+    (r"^(.+?)校验失败：目标卡与源数据不一致（首个差异偏移 0x([0-9a-f]+)）$",
+     lambda m: "%s verification failed: target card differs from the source data (first difference at offset 0x%s)" % (
+         _en_frag(m.group(1)), m.group(2))),
+    (r"^(.+?)前 ([\d.]+) MB 已逐字节校验一致（含 idbloader 与 u-boot FIT；GPT 主表区将在随后重建）$",
+     lambda m: "%s first %s MB verified byte-for-byte (includes idbloader and u-boot FIT; the primary GPT table is rebuilt afterwards)" % (
+         _en_frag(m.group(1)), m.group(2))),
+    (r"^(.+?)前 ([\d.]+) MB 已逐字节校验一致$",
+     lambda m: "%s first %s MB verified byte-for-byte" % (_en_frag(m.group(1)), m.group(2))),
+    (r"^读取镜像文件失败（文件被截断？）$", r"Failed to read the image file (truncated?)"),
+    (r"^写入(.+?) 失败（偏移 ([\d.]+) GB，已写入 ([\d.]+) / ([\d.]+) GB）：(.*)\n可能原因：目标卡实际容量小于标称值（虚标/扩容卡）、卡已损坏，或读卡器/USB 松动。请更换目标卡或读卡器后重试。$",
+     lambda m: "Write to %s failed (at %.3f GB, written %.2f / %.2f GB): %s\nPossible causes: the target card's real capacity is smaller than advertised (fake/expanded card), the card is faulty, or the reader/USB connection is loose. Try another card or reader." % (
+         _en_frag(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4)), m.group(5))),
+    # GPT diagnosis (dynamic)
+    (r"^主 GPT 头正常：分区表项指针 LBA (\d+) 指向的分区表 CRC 校验通过，无需修复。$",
+     r"Primary GPT header OK: the partition array CRC at pointer LBA \1 passes; no repair needed."),
+    (r"^主 GPT 头异常：分区表项指针指向 LBA (\d+)（该处不是有效分区表，CRC 不匹配）；有效分区表位于 LBA 2 且 CRC 校验通过，可一键修正。$",
+     r"Primary GPT header issue: the entry-array pointer points to LBA \1 (not a valid array, CRC mismatch); the valid array is at LBA 2 and passes CRC, so it can be fixed in one click."),
+    (r"^主 GPT 头指向 LBA (\d+) 的分区表 CRC 不匹配（期望 (0x[0-9a-f]+)，实际 (.*?)），且 LBA 2 的分区表也无效，不在本功能修复范围内，未做任何修改；请改用「修复系统卡」。$",
+     lambda m: "Primary GPT header points to LBA %s, whose partition array CRC does not match (expected %s, got %s), and the LBA 2 array is also invalid; this is outside what this tool can fix, so nothing was modified. Use “Repair System Card” instead." % (
+         m.group(1), m.group(2), m.group(3).replace("无法读取", "unreadable"))),
+    (r"^已写入主 GPT 头，但回读校验未通过：(.*)$", lambda m: "Primary GPT header written, but read-back verification failed: " + _en_msg(m.group(1))),
+    # job logs
+    (r"^目标卡 (\d+) 处于只读状态，正在清除只读属性…$", r"Target card \1 is read-only; clearing the read-only attribute…"),
+    (r"^目标卡 (\d+) 处于脱机状态，正在尝试联机…$", r"Target card \1 is offline; trying to bring it online…"),
+    (r"^Set-Disk 联机失败：(.*)$", r"Set-Disk online failed: \1"),
+    (r"^目标卡 (\d+) 处于脱机状态且无法自动联机。\n请在「磁盘管理」中右键该磁盘选择「联机」，或拔下读卡器重新插好后再试；若该卡正被 DiskGenius 等工具占用，请先关闭。\n(.*)$",
+     r"Target card \1 is offline and could not be brought online automatically.\nRight-click the disk in Disk Management and choose Online, or unplug and replug the reader; close DiskGenius or other tools using the card first.\n\2"),
+    (r"^无法清理目标卡 (\d+) 的分区表（请关闭 DiskGenius / 资源管理器窗口，确认磁盘为「联机」状态后重试）：\n(.*)$",
+     r"Cannot clean the partition table of target card \1 (close DiskGenius / Explorer windows, confirm the disk is Online, then retry):\n\2"),
+    (r"^已清除目标卡 (\d+) 的分区表$", r"Cleared the partition table of target card \1"),
+    (r"^(.*?)异常（(.*?)），重新打开磁盘后重试（第 (\d+)/3 次）…$",
+     r"Reopening the disk and retrying after %s error (%s) (attempt \3/3)…"),
+    (r"^已刷新磁盘 (\d+) 的分区表$", r"Refreshed the partition table of disk \1"),
+    (r"^格式化数据分区 (\d+)：(.*)$", r"Formatting data partition \1: \2"),
+    (r"^数据分区已格式化为 exFAT（卷标 (.*?)），占满剩余空间$",
+     r"Data partition formatted as exFAT (label \1), filling the remaining space"),
+    (r"^数据分区格式化失败（系统区已写入成功）：(.*)$",
+     r"Data partition format failed (the system area was written successfully): \1"),
+    (r"^扩展数据分区文件系统：(.*)$", r"Extending the data partition filesystem: \1"),
+    (r"^(.+?) 分区：([\d.]+) MB → ([\d.]+) MB（占满目标卡剩余空间）$",
+     r"\1 partition: \2 MB → \3 MB (fills the target card's remaining space)"),
+    (r"^(.+?) 分区：(新建|重建) ([\d.]+) MB（LBA (\d+)\.\.(\d+)，占满目标卡剩余容量）$",
+     lambda m: "%s partition: %s %s MB (LBA %s..%s, fills the remaining card capacity)" % (
+         m.group(1), {"新建": "new", "重建": "rebuilt"}.get(m.group(2), m.group(2)), m.group(3), m.group(4), m.group(5))),
+    (r"^目标卡容量太小，无法容纳系统区与数据分区（至少需要 ([\d.]+) MB）$",
+     r"Target card is too small for the system area and data partition (at least \1 MB required)"),
+    (r"^修复源：(.*?)（([\d.]+) MB，其中系统区 ([\d.]+) MB；分区：(.*?)）$",
+     r"Repair source: \1 (\2 MB, system area \3 MB; partitions: \4)"),
+    (r"^目标卡：磁盘 (\d+) (.*?) ([\d.]+) GB（轻量修复主 GPT 头，仅写 LBA 1 一个扇区）$",
+     lambda m: "Target card: disk %s %s %s GB (light primary GPT header fix, writes only the single LBA 1 sector)" % (
+         m.group(1), m.group(2).replace("TF 卡", "TF card"), m.group(3))),
+    (r"^目标卡：磁盘 (\d+) (.*?) ([\d.]+) GB$",
+     lambda m: "Target card: disk %s %s %s GB" % (m.group(1), m.group(2).replace("TF 卡", "TF card"), m.group(3))),
+    (r"^目标卡在 LBA (\d+) 处已有可用的 exFAT 数据分区，将保留卡上数据（不格式化）$",
+     r"Target card already has a usable exFAT data partition at LBA \1; existing data will be kept (not formatted)"),
+    (r"^将新建 (.*?) 分区（LBA (\d+) 起）并格式化为 exFAT（卷标 (.*?)）$",
+     r"A new \1 partition will be created (starting at LBA \2) and formatted as exFAT (label \3)"),
+    (r"^数据分区已占满目标卡剩余容量（([\d.]+) MB），无需扩展$",
+     r"The data partition already fills the target card's remaining capacity (\1 MB); no extension needed"),
+    (r"^修复完成：系统区已写入并通过引导区逐字节校验，(.*?) 分区已占满目标卡剩余容量（原有数据已保留）$",
+     r"Repair complete: system area written and verified byte-for-byte; the \1 partition fills the target card's remaining capacity (existing data kept)"),
+    (r"^修复完成：系统区已写入并通过引导区逐字节校验，(.*?) 分区已占满目标卡剩余容量（已格式化为空 exFAT，卷标 (.*?)）$",
+     r"Repair complete: system area written and verified byte-for-byte; the \1 partition fills the target card's remaining capacity (formatted as empty exFAT, label \2)"),
+    (r"^主 GPT 头（LBA 1）：签名 (.*?)，头 CRC (.*?)，分区表项指针 LBA (.*?)，表项 CRC (0x[0-9a-fA-F]+)$",
+     lambda m: "Primary GPT header (LBA 1): signature %s, header CRC %s, entry pointer LBA %s, array CRC %s" % (
+         {"OK": "OK", "缺失": "missing"}.get(m.group(1), m.group(1)),
+         {"通过": "pass", "失败": "fail"}.get(m.group(2), m.group(2)),
+         m.group(3), m.group(4))),
+    (r"^备份 GPT 头（LBA (.*?)）：(有效|无效)，分区表位于 LBA (.*?)，分区表 CRC 校验 (通过|失败)$",
+     lambda m: "Backup GPT header (LBA %s): %s, array at LBA %s, array CRC %s" % (
+         m.group(1), {"有效": "valid", "无效": "invalid"}.get(m.group(2), m.group(2)),
+         m.group(3), {"通过": "pass", "失败": "fail"}.get(m.group(4), m.group(4)))),
+    (r"^注意：主 GPT 头的入口指针与备份 GPT 头的入口指针相同（均指向 LBA (.*?)）$",
+     r"Note: the primary and backup GPT headers record the same entry-array pointer (both point to LBA \1)"),
+    (r"^有效分区表位于 LBA (\d+)（标准主分区表位置），将把分区表项指针从 LBA (\d+) 修正为 LBA (\d+)，并重算头 CRC$",
+     r"The valid partition array is at LBA \1 (the standard location); the entry pointer will be changed from LBA \2 to LBA \3 and the header CRC recomputed"),
+    (r"^回读校验通过：主 GPT 头 CRC 正确，分区表项指针 LBA (\d+) → 分区表 CRC 校验通过；分区表内容、备份 GPT 与所有分区数据均未改动$",
+     r"Read-back OK: primary GPT header CRC is correct, entry pointer LBA \1 → array CRC passes; array contents, backup GPT and all partition data are untouched"),
+]
+
+
+def _en_frag(s):
+    s = (s or "").strip()
+    for zh, en in (("引导区", "Boot area"), ("写入", "Write "), ("清理数据区起始扇区", "Clean data-area start sectors"),
+                   ("目标卡", "target card")):
+        if s == zh:
+            return en
+    if s.startswith("写入目标卡 "):
+        return "Writing to target card " + s[len("写入目标卡 "):]
+    return s
+
+
+def _en_msg(s):
+    if not isinstance(s, str) or not s:
+        return s
+    if s in _EN_EXACT:
+        return _EN_EXACT[s]
+    for pat, repl in _EN_RULES:
+        m = _re.match(pat, s, _re.S)
+        if m:
+            if callable(repl):
+                return repl(m)
+            return m.expand(repl)
+    return s
+
+
+def _tr(s, lang):
+    return _en_msg(s) if lang == "en" else s
+
+
+def _tr_log(line, lang):
+    if lang != "en" or not isinstance(line, str):
+        return line
+    m = _re.match(r"^(\[\d\d:\d\d:\d\d\] )(.*)$", line, _re.S)
+    if not m:
+        return _en_msg(line)
+    return m.group(1) + _en_msg(m.group(2))
+
+
+def _localize(res, lang):
+    if lang != "en" or not isinstance(res, dict):
+        return res
+    if isinstance(res.get("error"), str):
+        res["error"] = _en_msg(res["error"])
+    rep = res.get("report")
+    if isinstance(rep, dict) and isinstance(rep.get("message"), str):
+        rep["message"] = _en_msg(rep["message"])
+    return res
 
 
 # --------------------------------------------------------------------------
@@ -1093,20 +1329,20 @@ class Job:
             if eta is not None:
                 self.eta = float(eta)
 
-    def snapshot(self) -> dict:
+    def snapshot(self, lang: str = "zh") -> dict:
         with self.lock:
             return {
                 "kind": self.kind,
-                "title": self.title,
+                "title": _tr(self.title, lang),
                 "state": self.state,
-                "phase": self.phase,
+                "phase": _tr(self.phase, lang),
                 "percent": round(self.percent, 2),
                 "done": self.done,
                 "total": self.total,
                 "speed": round(self.speed, 1),
                 "eta": None if self.eta is None else round(self.eta, 1),
-                "logs": list(self.logs),
-                "error": self.error,
+                "logs": [_tr_log(l, lang) for l in self.logs],
+                "error": _tr(self.error, lang),
                 "result": self.result,
                 "meta": self.meta,
                 "elapsed": round((self.finished or time.time()) - self.started, 1),
@@ -1563,6 +1799,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def _lang(self):
+        v = (self.headers.get("X-Banana-Lang") or "").strip().lower()
+        return "en" if v.startswith("en") else "zh"
+
     def _send(self, code, body, ctype="application/json; charset=utf-8"):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -1590,38 +1830,40 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         p = urlparse(self.path)
+        lang = self._lang()
         if p.path in ("/", "/index.html"):
             self._send(200, HTML_PAGE, "text/html; charset=utf-8")
         elif p.path == "/api/ping":
             self._send(200, {"ok": True, "app": APP_NAME, "version": VERSION})
         elif p.path == "/api/disks":
-            self._send(200, api_disks())
+            self._send(200, _localize(api_disks(), lang))
         elif p.path == "/api/job":
-            snap = JOB.snapshot() if JOB is not None else None
+            snap = JOB.snapshot(lang) if JOB is not None else None
             self._send(200, {"ok": True, "job": snap, "admin": is_admin()})
         elif p.path == "/api/raw_info":
             qs = parse_qs(p.query)
-            self._send(200, api_raw_info((qs.get("path") or [""])[0]))
+            self._send(200, _localize(api_raw_info((qs.get("path") or [""])[0]), lang))
         elif p.path == "/api/gpt_check":
             qs = parse_qs(p.query)
             try:
                 dst_n = int((qs.get("dst") or ["0"])[0])
             except Exception:
                 dst_n = -1
-            self._send(200, api_gpt_check(dst_n))
+            self._send(200, _localize(api_gpt_check(dst_n), lang))
         else:
             self._send(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
         p = urlparse(self.path)
         data = self._read_json()
+        lang = self._lang()
         if p.path == "/api/start":
-            self._send(200, api_start(data))
+            self._send(200, _localize(api_start(data), lang))
         elif p.path == "/api/job/cancel":
             if JOB is not None and JOB.state == "running":
                 JOB.cancel_event.set()
                 return self._send(200, {"ok": True})
-            self._send(200, {"ok": False, "error": "没有正在运行的任务"})
+            self._send(200, _localize({"ok": False, "error": "没有正在运行的任务"}, lang))
         elif p.path == "/api/browse":
             path = choose_file("open", (data.get("initial") or "").strip())
             self._send(200, {"ok": bool(path), "path": path, "cancelled": not path})
@@ -1629,7 +1871,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True})
             threading.Timer(0.35, lambda: os._exit(0)).start()
         elif p.path == "/api/elevate":
-            self._send(200, _elevate())
+            self._send(200, _localize(_elevate(), lang))
         else:
             self._send(404, {"ok": False, "error": "not found"})
 
@@ -1865,43 +2107,44 @@ footer{margin-top:26px;text-align:center;color:var(--faint);font-size:12.5px;lin
       </div>
       <div>
         <h1>BananaDoctor</h1>
-        <div class="sub">系统卡修复工具 · 修复系统卡 · 主 GPT 头急救　<span id="verLabel"></span></div>
+        <div class="sub"><span data-en="System card repair tool · Repair system card · Primary GPT header rescue">系统卡修复工具 · 修复系统卡 · 主 GPT 头急救</span>　<span id="verLabel"></span></div>
       </div>
     </div>
     <div class="head-right">
       <span id="adminBadge" class="badge ok">检测权限中…</span>
-      <button class="btn sm" id="refreshBtn" title="重新扫描磁盘">刷新磁盘</button>
-      <button class="btn sm ghost" id="exitBtn">退出程序</button>
+      <button class="btn sm" id="refreshBtn" title="重新扫描磁盘" data-en-title="Rescan disks" data-en="Refresh disks">刷新磁盘</button>
+      <button class="btn sm ghost" id="exitBtn" data-en="Exit">退出程序</button>
+      <button class="btn sm ghost" id="langBtn" title="切换界面语言 / Switch UI language">English</button>
     </div>
   </header>
 
   <div id="adminBanner" class="banner hidden">
-    <span>当前没有管理员权限，无法读写物理磁盘。</span>
-    <button class="btn sm danger" id="elevateBtn">以管理员身份重启</button>
+    <span data-en="Not running as Administrator; physical disks cannot be read or written.">当前没有管理员权限，无法读写物理磁盘。</span>
+    <button class="btn sm danger" id="elevateBtn" data-en="Restart as Administrator">以管理员身份重启</button>
   </div>
 
   <div class="tabs" id="modeTabs">
-    <button class="tab-btn active" data-tab="tab-repair"><span class="num">1</span>修复系统卡</button>
-    <button class="tab-btn" data-tab="tab-gptfix"><span class="num">2</span>修复主 GPT 头</button>
+    <button class="tab-btn active" data-tab="tab-repair"><span class="num">1</span><span data-en="Repair System Card">修复系统卡</span></button>
+    <button class="tab-btn" data-tab="tab-gptfix"><span class="num">2</span><span data-en="Fix Primary GPT Header">修复主 GPT 头</span></button>
   </div>
 
   <section class="tab active" id="tab-repair">
     <div class="grid2">
       <div class="panel">
         <div class="panel-head">
-          <div class="panel-title"><span class="step-dot">1</span>原始系统镜像</div>
-          <span class="hint">.img（DiskGenius 备份的系统区）</span>
+          <div class="panel-title"><span class="step-dot">1</span><span data-en="Raw system image">原始系统镜像</span></div>
+          <span class="hint" data-en=".img (system area backed up with DiskGenius)">.img（DiskGenius 备份的系统区）</span>
         </div>
         <div class="path-row">
-          <input type="text" id="rpPath" placeholder="选择或填写原始系统镜像，例如 D:\banana-rgds-plus.img" spellcheck="false">
-          <button class="btn" id="rpBrowse">浏览…</button>
+          <input type="text" id="rpPath" placeholder="选择或填写原始系统镜像，例如 D:\banana-rgds-plus.img" data-en-ph="Select or enter the raw system image, e.g. D:\banana-rgds-plus.img" spellcheck="false">
+          <button class="btn" id="rpBrowse" data-en="Browse…">浏览…</button>
         </div>
         <div class="img-info" id="rpInfo">选择原始镜像后显示分区与引导检查结果。</div>
       </div>
       <div class="panel target">
         <div class="panel-head">
-          <div class="panel-title"><span class="step-dot">2</span>目标卡（将被修复）</div>
-          <span class="hint">待修复的卡</span>
+          <div class="panel-title"><span class="step-dot">2</span><span data-en="Target card (to be repaired)">目标卡（将被修复）</span></div>
+          <span class="hint" data-en="The card to repair">待修复的卡</span>
         </div>
         <select id="rpDst" class="disk-select"></select>
         <div class="disk-info" id="rpDstInfo"></div>
@@ -1910,56 +2153,56 @@ footer{margin-top:26px;text-align:center;color:var(--faint);font-size:12.5px;lin
 
     <label class="check" style="margin:2px 2px 12px;display:inline-flex">
       <input type="checkbox" id="rpFormat">
-      <span>同时格式化数据分区（<b>清空卡上已有的存档 / 游戏</b>）</span>
+      <span data-en-html="Also format the data partition (<b>erases existing saves / games on the card</b>)">同时格式化数据分区（<b>清空卡上已有的存档 / 游戏</b>）</span>
     </label>
     <div class="warnbox">
       <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r=".6" fill="currentColor"/></svg>
-      <span>用于修复被 DiskGenius 还原系统区后无法开机、分区表缺少 <b>banana-data</b>、或在精简镜像恢复中途失败的 TF 卡：写入引导 + boot + root-a/b，重建 GPT 并补建 <b>banana-data</b> 分区占满剩余容量，逐字节校验引导区。<br>未勾选「同时格式化」时：若卡上已有可用的 exFAT 数据分区则<b>保留其中的存档/游戏</b>并扩展到满容量；否则自动新建并格式化为空 exFAT（卷标 BANANA）。</span>
+      <span data-en-html="For TF cards that no longer boot after DiskGenius restored the system area, whose partition table lacks <b>banana-data</b>, or whose slim-image restore failed midway: writes bootloader + boot + root-a/b, rebuilds the GPT and creates a <b>banana-data</b> partition filling the remaining capacity, then verifies the boot area byte-for-byte.<br>When &quot;Also format&quot; is unticked: if the card already has a usable exFAT data partition, its <b>saves/games are kept</b> and it is extended to full capacity; otherwise a new empty exFAT partition is created and formatted (label BANANA).">用于修复被 DiskGenius 还原系统区后无法开机、分区表缺少 <b>banana-data</b>、或在精简镜像恢复中途失败的 TF 卡：写入引导 + boot + root-a/b，重建 GPT 并补建 <b>banana-data</b> 分区占满剩余容量，逐字节校验引导区。<br>未勾选「同时格式化」时：若卡上已有可用的 exFAT 数据分区则<b>保留其中的存档/游戏</b>并扩展到满容量；否则自动新建并格式化为空 exFAT（卷标 BANANA）。</span>
     </div>
 
     <div class="action-bar">
       <div class="action-note" id="rpNote">选择原始系统镜像和目标卡后开始修复。</div>
-      <button class="btn primary big" id="rpStart">开始修复</button>
+      <button class="btn primary big" id="rpStart" data-en="Start Repair">开始修复</button>
     </div>
   </section>
 
   <section class="tab" id="tab-gptfix">
     <div class="panel target">
       <div class="panel-head">
-        <div class="panel-title"><span class="step-dot">1</span>目标卡（黑屏 / 无法启动的卡）</div>
-        <span class="hint">先检测（只读，不修改卡）</span>
+        <div class="panel-title"><span class="step-dot">1</span><span data-en="Target card (black screen / unbootable card)">目标卡（黑屏 / 无法启动的卡）</span></div>
+        <span class="hint" data-en="Check first (read-only, does not modify the card)">先检测（只读，不修改卡）</span>
       </div>
       <select id="gfDst" class="disk-select"></select>
       <div class="disk-info" id="gfDstInfo"></div>
       <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
-        <button class="btn" id="gfCheck">重新检测 GPT</button>
+        <button class="btn" id="gfCheck" data-en="Re-check GPT">重新检测 GPT</button>
       </div>
     </div>
 
     <div class="panel" style="margin-top:16px">
       <div class="panel-head">
-        <div class="panel-title"><span class="step-dot">2</span>主 GPT 头检测结果</div>
-        <span class="hint">主 GPT 头 / 分区表项指针 / 备份 GPT</span>
+        <div class="panel-title"><span class="step-dot">2</span><span data-en="Primary GPT header check result">主 GPT 头检测结果</span></div>
+        <span class="hint" data-en="Primary GPT header / entry pointer / backup GPT">主 GPT 头 / 分区表项指针 / 备份 GPT</span>
       </div>
       <div class="img-info" id="gfResult" style="margin-top:0">选择目标卡后点击“重新检测 GPT”。</div>
     </div>
 
     <div class="warnbox">
       <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r=".6" fill="currentColor"/></svg>
-      <span>适用症状：在电脑上分区、卷和文件都正常（Windows 主 GPT 头失效时会自动改用备份 GPT），但插回掌机<b>黑屏无法启动</b>；常见于被分区 / 克隆工具改写过分区表之后。<br>
+      <span data-en-html="Applies when partitions, volumes and files look normal on a PC (Windows falls back to the backup GPT when the primary header is bad), but the card <b>black-screens and will not boot</b> in the handheld; often seen after a partition/clone tool rewrote the partition table.<br>This feature only checks and fixes the <b>partition entry pointer</b> in the primary GPT header (LBA 1), recomputing the header CRC when needed, and <b>writes only the single LBA 1 sector</b>; it never modifies partition contents, never formats and never touches partitions or data, and verifies the result by reading it back.">适用症状：在电脑上分区、卷和文件都正常（Windows 主 GPT 头失效时会自动改用备份 GPT），但插回掌机<b>黑屏无法启动</b>；常见于被分区 / 克隆工具改写过分区表之后。<br>
       本功能只检查并修正主 GPT 头（LBA 1）里的<b>分区表项指针</b>（需要时重算头 CRC），<b>只写 LBA 1 这一个扇区</b>；不修改分区表内容、不格式化、不动任何分区与数据，写入后自动回读校验。</span>
     </div>
 
     <div class="action-bar">
       <div class="action-note" id="gfNote">先检测；仅当检测到“主 GPT 头指针错误且 LBA 2 分区表有效”时可一键修复。</div>
-      <button class="btn primary big" id="gfStart" disabled>一键修复主 GPT 头</button>
+      <button class="btn primary big" id="gfStart" disabled data-en="One-click Fix Primary GPT Header">一键修复主 GPT 头</button>
     </div>
   </section>
 
   <footer>
-    BananaDoctor v1.1.0 · 仅支持 Windows · 需要管理员权限 · 请在操作过程中保持读卡器连接稳定<br>
-    修复系统卡 = 用原始系统区镜像（.img）写入 idbloader + u-boot + boot + banana-root-a/b，重建 GPT 并补建 banana-data 占满剩余容量 · 引导区写入后逐字节校验<br>
-    修复主 GPT 头 = 修正主 GPT 头中的分区表项指针（只写 LBA 1 一个扇区），不改分区表内容与数据
+    <span data-en="BananaDoctor v1.1.0 · Windows only · Administrator rights required · Keep the card reader connected during operations">BananaDoctor v1.1.0 · 仅支持 Windows · 需要管理员权限 · 请在操作过程中保持读卡器连接稳定</span><br>
+    <span data-en="Repair System Card = write idbloader + u-boot + boot + banana-root-a/b from a raw system-area image (.img), rebuild the GPT and create banana-data to fill the remaining capacity · the boot area is verified byte-for-byte after writing">修复系统卡 = 用原始系统区镜像（.img）写入 idbloader + u-boot + boot + banana-root-a/b，重建 GPT 并补建 banana-data 占满剩余容量 · 引导区写入后逐字节校验</span><br>
+    <span data-en="Fix Primary GPT Header = fix the partition entry pointer in the primary GPT header (writes only the single LBA 1 sector), leaving partition contents and data untouched">修复主 GPT 头 = 修正主 GPT 头中的分区表项指针（只写 LBA 1 一个扇区），不改分区表内容与数据</span>
   </footer>
 </div>
 
@@ -1976,7 +2219,7 @@ footer{margin-top:26px;text-align:center;color:var(--faint);font-size:12.5px;lin
     <div class="dialog-body" id="confirmBody"></div>
     <label class="check"><input type="checkbox" id="confirmCheck"><span id="confirmCheckText">我已确认，明白目标磁盘上的所有数据将被清除且无法恢复</span></label>
     <div class="dialog-foot">
-      <button class="btn ghost" id="confirmCancel">取消</button>
+      <button class="btn ghost" id="confirmCancel" data-en="Cancel">取消</button>
       <button class="btn danger" id="confirmOk" disabled>确认执行</button>
     </div>
   </div>
@@ -2003,8 +2246,8 @@ footer{margin-top:26px;text-align:center;color:var(--faint);font-size:12.5px;lin
     <div class="result-banner" id="runResult"></div>
     <pre class="log" id="runLog"></pre>
     <div class="dialog-foot">
-      <button class="btn ghost" id="runCancel">取消任务</button>
-      <button class="btn primary" id="runClose" disabled>关闭</button>
+      <button class="btn ghost" id="runCancel" data-en="Cancel task">取消任务</button>
+      <button class="btn primary" id="runClose" disabled data-en="Close">关闭</button>
     </div>
   </div>
 </div>
@@ -2012,6 +2255,20 @@ footer{margin-top:26px;text-align:center;color:var(--faint);font-size:12.5px;lin
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const LANG_KEY = 'bananadoctor.lang';
+let LANG = (function(){
+  try { const v = localStorage.getItem(LANG_KEY); if (v === 'zh' || v === 'en') return v; } catch(e){}
+  return /^zh/i.test(navigator.language || '') ? 'zh' : 'en';
+})();
+function T(zh, en){ return LANG === 'en' ? en : zh; }
+const _origFetch = window.fetch.bind(window);
+window.fetch = function(u, o){
+  o = Object.assign({}, o || {});
+  const h = new Headers(o.headers || {});
+  h.set('X-Banana-Lang', LANG);
+  o.headers = h;
+  return _origFetch(u, o);
+};
 let DISKS = [];
 let ADMIN = false;
 let JOB = null;
@@ -2041,10 +2298,10 @@ function fmtSpeed(bps){
 function fmtEta(s){
   if (s == null || !isFinite(s)) return '--';
   s = Math.round(s);
-  if (s < 60) return s + ' 秒';
+  if (s < 60) return s + T(' 秒', 's');
   const m = Math.floor(s / 60), r = s % 60;
-  if (m < 60) return m + ' 分 ' + String(r).padStart(2, '0') + ' 秒';
-  return Math.floor(m / 60) + ' 小时 ' + (m % 60) + ' 分';
+  if (m < 60) return m + T(' 分 ', 'm ') + String(r).padStart(2, '0') + T(' 秒', 's');
+  return Math.floor(m / 60) + T(' 小时 ', 'h ') + (m % 60) + T(' 分', 'm');
 }
 function selectableDisks(){ return DISKS.filter(d => d.selectable); }
 function diskByNo(n){ return DISKS.find(d => String(d.number) === String(n)); }
@@ -2054,30 +2311,30 @@ function fillSelect(el, list, value){
   el.innerHTML = '';
   if (!list.length){
     const o = document.createElement('option');
-    o.value = ''; o.textContent = '未检测到可用磁盘';
+    o.value = ''; o.textContent = T('未检测到可用磁盘', 'No disks detected');
     el.appendChild(o); return;
   }
   list.forEach(d => {
     const o = document.createElement('option');
     o.value = d.number;
-    o.textContent = '磁盘 ' + d.number + ' · ' + d.model + ' · ' + fmtSize(d.size) + (d.bus ? ' · ' + d.bus : '');
+    o.textContent = T('磁盘 ', 'Disk ') + d.number + ' · ' + d.model + ' · ' + fmtSize(d.size) + (d.bus ? ' · ' + d.bus : '');
     if (String(d.number) === String(value)) o.selected = true;
     el.appendChild(o);
   });
 }
 
 function diskInfoHtml(d, role){
-  if (!d) return '<div class="empty">请选择磁盘</div>';
+  if (!d) return '<div class="empty">' + T('请选择磁盘', 'Select a disk') + '</div>';
   const parts = (d.partitions || []).map(p => {
-    const label = p.label || p.fs || '分区';
+    const label = p.label || p.fs || T('分区', 'Partition');
     return '<span class="part"><b>#' + p.number + '</b> ' + esc(label) +
       ' <em>' + fmtSize(p.size) + '</em>' + (p.letter ? ' <i>' + esc(p.letter) + ':</i>' : '') + '</span>';
   }).join('');
   return '<div class="di-top"><div><div class="di-model">' + esc(d.model) + '</div>' +
-    '<div class="di-sub">磁盘 ' + d.number + ' · ' + fmtSize(d.size) + (d.bus ? ' · ' + esc(d.bus) : '') +
-    (d.offline ? ' · 脱机' : '') + '</div></div>' +
-    '<span class="role ' + role + '">' + (role === 'src' ? '读取源' : '写入目标') + '</span></div>' +
-    '<div class="parts">' + (parts || '<span class="hint">无分区信息</span>') + '</div>';
+    '<div class="di-sub">' + T('磁盘 ', 'Disk ') + d.number + ' · ' + fmtSize(d.size) + (d.bus ? ' · ' + esc(d.bus) : '') +
+    (d.offline ? T(' · 脱机', ' · offline') : '') + '</div></div>' +
+    '<span class="role ' + role + '">' + T(role === 'src' ? '读取源' : '写入目标', role === 'src' ? 'Source' : 'Target') + '</span></div>' +
+    '<div class="parts">' + (parts || '<span class="hint">' + T('无分区信息', 'No partition info') + '</span>') + '</div>';
 }
 
 function normalizeSelectors(){
@@ -2104,13 +2361,18 @@ function updateAll(){
   const fmt = $('rpFormat').checked;
   $('rpStart').disabled = !(rawPath && rd) || (JOB && JOB.state === 'running');
   if (rawPath && rd && RAW_INFO){
-    $('rpNote').innerHTML = '将把系统区 <b>' + fmtSize(RAW_INFO.payload_mb * 1048576) + '</b> 写入磁盘 <b>' + rd.number +
+    $('rpNote').innerHTML = T(
+      '将把系统区 <b>' + fmtSize(RAW_INFO.payload_mb * 1048576) + '</b> 写入磁盘 <b>' + rd.number +
       '</b>，重建 GPT 并' + (RAW_INFO.data_first_lba ? '补建/扩展 <b>banana-data</b> 占满剩余容量' : '重建数据分区') + '；' +
-      (fmt ? '<b>数据分区将被强制格式化（清空）。</b>' : '若卡上已有可用 exFAT 数据分区会保留数据，否则自动新建并格式化。');
+      (fmt ? '<b>数据分区将被强制格式化（清空）。</b>' : '若卡上已有可用 exFAT 数据分区会保留数据，否则自动新建并格式化。'),
+      'Write the <b>' + fmtSize(RAW_INFO.payload_mb * 1048576) + '</b> system area to disk <b>' + rd.number +
+      '</b>, rebuild the GPT and ' + (RAW_INFO.data_first_lba ? 'create/extend <b>banana-data</b> to fill the remaining space' : 'rebuild the data partition') + '; ' +
+      (fmt ? '<b>the data partition will be force-formatted (erased).</b>' : 'an existing usable exFAT data partition keeps its data; otherwise one is created and formatted.')
+    );
   } else if (rawPath && rd){
-    $('rpNote').textContent = '检查原始镜像中…';
+    $('rpNote').textContent = T('检查原始镜像中…', 'Checking the raw image…');
   } else {
-    $('rpNote').textContent = '选择原始系统镜像和目标卡后开始修复。';
+    $('rpNote').textContent = T('选择原始系统镜像和目标卡后开始修复。', 'Choose a raw system image and a target card to start the repair.');
   }
   // primary GPT header fix
   const gd = diskByNo(SEL.gfDst);
@@ -2118,16 +2380,18 @@ function updateAll(){
   const gRunning = !!(JOB && JOB.state === 'running');
   $('gfStart').disabled = !(gd && greps && greps.fixable) || gRunning;
   if (!gd){
-    $('gfNote').textContent = '请选择目标卡后再检测。';
+    $('gfNote').textContent = T('请选择目标卡后再检测。', 'Select a target card, then run the check.');
   } else if (!greps){
-    $('gfNote').textContent = '正在读取 GPT，或尚未检测。';
+    $('gfNote').textContent = T('正在读取 GPT，或尚未检测。', 'Reading the GPT, or not checked yet.');
   } else if (greps.issue === null){
-    $('gfNote').innerHTML = '<b style="color:var(--green)">主 GPT 头正常</b>，无需修复。';
+    $('gfNote').innerHTML = T('<b style="color:var(--green)">主 GPT 头正常</b>，无需修复。', '<b style="color:var(--green)">Primary GPT header OK</b>; no repair needed.');
   } else if (greps.fixable){
-    $('gfNote').innerHTML = '发现主 GPT 头分区表项指针错误（LBA ' + esc((greps.primary || {}).ent_lba) +
-      ' → LBA ' + esc(greps.fix_lba) + '）。点击右侧按钮<b>只修正该指针</b>，仅写入 LBA 1 一个扇区。';
+    $('gfNote').innerHTML = T(
+      '发现主 GPT 头分区表项指针错误（LBA ' + esc((greps.primary || {}).ent_lba) + ' → LBA ' + esc(greps.fix_lba) + '）。点击右侧按钮<b>只修正该指针</b>，仅写入 LBA 1 一个扇区。',
+      'The primary GPT header entry-array pointer is wrong (LBA ' + esc((greps.primary || {}).ent_lba) + ' → LBA ' + esc(greps.fix_lba) + '). The button <b>fixes only that pointer</b> and writes only the single LBA 1 sector.'
+    );
   } else {
-    $('gfNote').innerHTML = '<b style="color:var(--red)">' + esc(greps.message || '无法自动修复') + '</b>';
+    $('gfNote').innerHTML = '<b style="color:var(--red)">' + esc(greps.message || T('无法自动修复', 'cannot be fixed automatically')) + '</b>';
   }
 }
 
@@ -2138,7 +2402,7 @@ $('gfDst').addEventListener('change', e => {
   renderAll(); fetchGptCheck();
 });
 $('gfCheck').addEventListener('click', () => fetchGptCheck());
-$('rpPath').addEventListener('input', () => { RAW_INFO = null; $('rpInfo').textContent = '选择原始镜像后显示分区与引导检查结果。'; debounceRawInfo(); });
+$('rpPath').addEventListener('input', () => { renderRawInfo(null); debounceRawInfo(); });
 $('rpFormat').addEventListener('change', () => updateAll());
 
 let rawInfoTimer = null;
@@ -2146,26 +2410,31 @@ function debounceRawInfo(){
   clearTimeout(rawInfoTimer);
   rawInfoTimer = setTimeout(fetchRawInfo, 420);
 }
+function renderRawInfo(info){
+  RAW_INFO = info;
+  if (!info){
+    $('rpInfo').textContent = T('选择原始镜像后显示分区与引导检查结果。', 'Select a raw image to see its partitions and bootloader check.');
+    return;
+  }
+  const parts = (info.partitions || []).map(p =>
+    '<span class="part"><b>' + esc(p.name) + '</b> <em>' + fmtSize(p.size_mb * 1048576) + '</em></span>').join('');
+  $('rpInfo').innerHTML = '<div class="kv">' +
+    '<div><span>' + T('类型', 'Type') + '</span><b>' + esc(T('原始系统镜像（仅系统区）', 'Raw system image (system area only)')) + '</b></div>' +
+    '<div><span>' + T('文件大小', 'File size') + '</span><b>' + fmtSize(info.size) + '</b></div>' +
+    '<div><span>' + T('系统区', 'System area') + '</span><b>' + info.payload_mb + ' MB</b></div>' +
+    '<div><span>' + T('引导程序', 'Bootloader') + '</span><b style="color:var(--green)">✓ idbloader + u-boot FIT</b></div>' +
+    '</div><div class="parts" style="margin-top:8px">' + parts +
+    '<span class="part"><b>banana-data</b> <em>' + T('剩余容量（修复时新建/扩展）', 'remaining space (created/extended on repair)') + '</em></span></div>';
+}
 async function fetchRawInfo(){
   const path = $('rpPath').value.trim();
-  if (!path){ RAW_INFO = null; $('rpInfo').textContent = '选择原始镜像后显示分区与引导检查结果。'; updateAll(); return; }
+  if (!path){ renderRawInfo(null); updateAll(); return; }
   try {
     const r = await fetch('/api/raw_info?path=' + encodeURIComponent(path));
     const j = await r.json();
-    if (!j.ok){ RAW_INFO = null; $('rpInfo').innerHTML = '<div class="err">' + esc(j.error || '无法读取原始镜像') + '</div>'; }
-    else {
-      RAW_INFO = j.info;
-      const parts = (j.info.partitions || []).map(p =>
-        '<span class="part"><b>' + esc(p.name) + '</b> <em>' + fmtSize(p.size_mb * 1048576) + '</em></span>').join('');
-      $('rpInfo').innerHTML = '<div class="kv">' +
-        '<div><span>类型</span><b>' + esc(j.info.mode_name) + '</b></div>' +
-        '<div><span>文件大小</span><b>' + fmtSize(j.info.size) + '</b></div>' +
-        '<div><span>系统区</span><b>' + j.info.payload_mb + ' MB</b></div>' +
-        '<div><span>引导程序</span><b style="color:var(--green)">✓ idbloader + u-boot FIT</b></div>' +
-        '</div><div class="parts" style="margin-top:8px">' + parts +
-        '<span class="part"><b>banana-data</b> <em>剩余容量（修复时新建/扩展）</em></span></div>';
-    }
-  } catch(e){ RAW_INFO = null; $('rpInfo').innerHTML = '<div class="err">读取原始镜像信息失败</div>'; }
+    if (!j.ok){ RAW_INFO = null; $('rpInfo').innerHTML = '<div class="err">' + esc(j.error || T('无法读取原始镜像', 'Cannot read the raw image')) + '</div>'; }
+    else { renderRawInfo(j.info); }
+  } catch(e){ RAW_INFO = null; $('rpInfo').innerHTML = '<div class="err">' + T('读取原始镜像信息失败', 'Failed to read the raw image info') + '</div>'; }
   updateAll();
 }
 
@@ -2187,88 +2456,94 @@ function renderGptReport(rep){
   const p = rep.primary || {}, b = rep.backup || {};
   const entOk = rep.ent_at_header_lba_crc === rep.expected_crc;
   const lba2Ok = rep.ent_at_lba2_crc === rep.expected_crc;
-  const okTxt = '<b style="color:var(--green)">✓ 通过</b>';
-  const badTxt = '<b style="color:var(--red)">✗ 失败</b>';
+  const okTxt = '<b style="color:var(--green)">' + T('✓ 通过', '✓ Pass') + '</b>';
+  const badTxt = '<b style="color:var(--red)">' + T('✗ 失败', '✗ Fail') + '</b>';
   let rows = '';
   if (!p.sig_ok){
-    rows += '<div><span>主 GPT 头（LBA 1）</span><b style="color:var(--red)">✗ 未找到 EFI PART 签名</b></div>';
+    rows += '<div><span>' + T('主 GPT 头（LBA 1）', 'Primary GPT header (LBA 1)') + '</span><b style="color:var(--red)">✗ ' + T('未找到 EFI PART 签名', 'EFI PART signature not found') + '</b></div>';
   } else if (!p.crc_ok){
-    rows += '<div><span>主 GPT 头（LBA 1）</span><b style="color:var(--red)">✗ 头 CRC 校验失败</b></div>';
+    rows += '<div><span>' + T('主 GPT 头（LBA 1）', 'Primary GPT header (LBA 1)') + '</span><b style="color:var(--red)">✗ ' + T('头 CRC 校验失败', 'header CRC check failed') + '</b></div>';
   } else {
-    rows += '<div><span>主 GPT 头（LBA 1）</span><b style="color:var(--green)">✓ 有效（签名 + 头 CRC 通过）</b></div>';
-    rows += '<div><span>分区表项指针</span><b style="' + (rep.issue === 'ent_lba' ? 'color:var(--red)' : '') + '">LBA ' + esc(p.ent_lba) + (rep.issue === 'ent_lba' ? '（无效）' : '') + '</b></div>';
-    rows += '<div><span>指针处分区表 CRC</span><b>' + (entOk ? '<span style="color:var(--green)">' + crcHex(rep.ent_at_header_lba_crc) + ' ✓</span>' : '<span style="color:var(--red)">' + crcHex(rep.ent_at_header_lba_crc) + ' ✗</span>') + ' <span class="hint">期望 ' + crcHex(rep.expected_crc) + '</span></b></div>';
-    rows += '<div><span>LBA 2 分区表 CRC</span><b>' + (lba2Ok ? '<span style="color:var(--green)">' + crcHex(rep.ent_at_lba2_crc) + ' ✓</span>' : '<span style="color:var(--muted)">' + crcHex(rep.ent_at_lba2_crc) + '</span>') + '</b></div>';
+    rows += '<div><span>' + T('主 GPT 头（LBA 1）', 'Primary GPT header (LBA 1)') + '</span><b style="color:var(--green)">✓ ' + T('有效（签名 + 头 CRC 通过）', 'valid (signature + header CRC pass)') + '</b></div>';
+    rows += '<div><span>' + T('分区表项指针', 'Entry array pointer') + '</span><b style="' + (rep.issue === 'ent_lba' ? 'color:var(--red)' : '') + '">LBA ' + esc(p.ent_lba) + (rep.issue === 'ent_lba' ? T('（无效）', ' (invalid)') : '') + '</b></div>';
+    rows += '<div><span>' + T('指针处分区表 CRC', 'Array CRC at pointer') + '</span><b>' + (entOk ? '<span style="color:var(--green)">' + crcHex(rep.ent_at_header_lba_crc) + ' ✓</span>' : '<span style="color:var(--red)">' + crcHex(rep.ent_at_header_lba_crc) + ' ✗</span>') + ' <span class="hint">' + T('期望 ', 'expected ') + crcHex(rep.expected_crc) + '</span></b></div>';
+    rows += '<div><span>' + T('LBA 2 分区表 CRC', 'LBA 2 array CRC') + '</span><b>' + (lba2Ok ? '<span style="color:var(--green)">' + crcHex(rep.ent_at_lba2_crc) + ' ✓</span>' : '<span style="color:var(--muted)">' + crcHex(rep.ent_at_lba2_crc) + '</span>') + '</b></div>';
   }
-  rows += '<div><span>备份 GPT 头（LBA ' + esc(b.lba != null ? b.lba : '?') + '）</span>' + (b.valid ? '<b style="color:var(--green)">✓ 有效</b>' : '<b style="color:var(--muted)">' + (b.sig_ok ? 'CRC 校验失败' : '未找到') + '</b>') + '</div>';
+  rows += '<div><span>' + T('备份 GPT 头（LBA ', 'Backup GPT header (LBA ') + esc(b.lba != null ? b.lba : '?') + T('）', ')') + '</span>' + (b.valid ? '<b style="color:var(--green)">✓ ' + T('有效', 'valid') + '</b>' : '<b style="color:var(--muted)">' + (b.sig_ok ? T('CRC 校验失败', 'CRC check failed') : T('未找到', 'not found')) + '</b>') + '</div>';
   if (rep.backup_entries_lba){
-    rows += '<div><span>备份分区表（LBA ' + esc(rep.backup_entries_lba) + '）</span>' + (rep.backup_entries_crc === rep.expected_crc ? okTxt : badTxt) + '</div>';
+    rows += '<div><span>' + T('备份分区表（LBA ', 'Backup partition array (LBA ') + esc(rep.backup_entries_lba) + T('）', ')') + '</span>' + (rep.backup_entries_crc === rep.expected_crc ? okTxt : badTxt) + '</div>';
   }
   const healthy = (rep.issue === null);
   const col = healthy ? 'var(--green)' : (rep.fixable ? 'var(--gold-deep)' : 'var(--red)');
   const bg = healthy ? 'var(--green-soft)' : (rep.fixable ? 'var(--gold-soft)' : 'var(--red-soft)');
   $('gfResult').innerHTML = '<div class="kv" style="flex-direction:column;gap:5px">' + rows + '</div>' +
     '<div style="margin-top:10px;padding:10px 12px;border-radius:12px;background:' + bg + ';color:' + col + ';font-weight:700;line-height:1.6">' + esc(rep.message) + '</div>' +
-    (rep.fixable ? '<div class="hint" style="margin-top:8px">修复动作：仅把主 GPT 头中的分区表项指针改为 <b>LBA ' + esc(rep.fix_lba) + '</b> 并重算头 CRC；只写入 LBA 1 一个扇区，不改动分区表内容与任何数据。</div>' : '');
+    (rep.fixable ? '<div class="hint" style="margin-top:8px">' + T(
+      '修复动作：仅把主 GPT 头中的分区表项指针改为 <b>LBA ' + esc(rep.fix_lba) + '</b> 并重算头 CRC；只写入 LBA 1 一个扇区，不改动分区表内容与任何数据。',
+      'Repair action: change only the partition entry pointer in the primary GPT header to <b>LBA ' + esc(rep.fix_lba) + '</b> and recompute the header CRC; writes only the single LBA 1 sector, leaving partition contents and all data untouched.'
+    ) + '</div>' : '');
 }
 
 async function fetchGptCheck(){
   const d = diskByNo(SEL.gfDst);
   if (!d){
     GPT_REPORT = null; GPT_REPORT_DISK = null;
-    $('gfResult').textContent = '请选择目标卡。';
+    $('gfResult').textContent = T('请选择目标卡。', 'Select a target card.');
     updateAll(); return;
   }
   const myNo = Number(d.number);
-  $('gfResult').innerHTML = '<span class="hint">正在读取 GPT（只读，不修改卡）…</span>';
+  $('gfResult').innerHTML = '<span class="hint">' + T('正在读取 GPT（只读，不修改卡）…', 'Reading the GPT (read-only, does not modify the card)…') + '</span>';
   try {
     const r = await fetch('/api/gpt_check?dst=' + encodeURIComponent(myNo));
     const j = await r.json();
     if (!j.ok){
       GPT_REPORT = null; GPT_REPORT_DISK = null;
-      $('gfResult').innerHTML = '<div class="err">' + esc(j.error || '检测失败') + '</div>';
+      $('gfResult').innerHTML = '<div class="err">' + esc(j.error || T('检测失败', 'Check failed')) + '</div>';
     } else if (SEL.gfDst != null && Number(SEL.gfDst) === myNo){
       GPT_REPORT = j.report; GPT_REPORT_DISK = myNo;
       renderGptReport(j.report);
     }
   } catch(e){
     GPT_REPORT = null; GPT_REPORT_DISK = null;
-    $('gfResult').innerHTML = '<div class="err">检测请求失败</div>';
+    $('gfResult').innerHTML = '<div class="err">' + T('检测请求失败', 'Check request failed') + '</div>';
   }
   updateAll();
 }
 
 /* ---------- load disks ---------- */
+function setAdminBadge(){
+  const badge = $('adminBadge');
+  if (ADMIN){ badge.className = 'badge ok'; badge.textContent = T('● 管理员权限', '● Administrator'); }
+  else { badge.className = 'badge bad'; badge.textContent = T('● 无管理员权限', '● No administrator rights'); }
+}
 async function loadDisks(){
   try {
     const r = await fetch('/api/disks');
     const j = await r.json();
-    if (!j.ok){ alert('获取磁盘列表失败：' + (j.error || '')); return; }
+    if (!j.ok){ alert(T('获取磁盘列表失败：', 'Failed to get the disk list: ') + (j.error || '')); return; }
     DISKS = j.disks || [];
     ADMIN = !!j.admin;
-    const badge = $('adminBadge');
-    if (ADMIN){ badge.className = 'badge ok'; badge.textContent = '● 管理员权限'; }
-    else { badge.className = 'badge bad'; badge.textContent = '● 无管理员权限'; }
+    setAdminBadge();
     $('adminBanner').classList.toggle('hidden', ADMIN);
     renderAll();
     if (activeTabId() === 'tab-gptfix' && !(JOB && JOB.state === 'running')){ GPT_REPORT = null; fetchGptCheck(); }
   } catch(e){
     $('adminBadge').className = 'badge bad';
-    $('adminBadge').textContent = '● 连接服务失败';
+    $('adminBadge').textContent = T('● 连接服务失败', '● Service unreachable');
   }
 }
 $('refreshBtn').addEventListener('click', () => loadDisks());
 $('elevateBtn').addEventListener('click', async () => {
-  if (JOB && JOB.state === 'running'){ alert('任务运行中，无法重启'); return; }
+  if (JOB && JOB.state === 'running'){ alert(T('任务运行中，无法重启', 'A task is running; cannot restart')); return; }
   const r = await fetch('/api/elevate', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
   const j = await r.json();
-  if (!j.ok) alert(j.error || '提权失败');
+  if (!j.ok) alert(j.error || T('提权失败', 'Elevation failed'));
 });
 $('exitBtn').addEventListener('click', async () => {
-  if (JOB && JOB.state === 'running'){ alert('任务运行中，请先完成或取消任务'); return; }
-  if (!confirm('确定退出 BananaDoctor？')) return;
+  if (JOB && JOB.state === 'running'){ alert(T('任务运行中，请先完成或取消任务', 'A task is running; finish or cancel it first')); return; }
+  if (!confirm(T('确定退出 BananaDoctor？', 'Exit BananaDoctor?'))) return;
   try { await fetch('/api/exit', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}); } catch(e){}
-  document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;font-family:sans-serif;color:#555">BananaDoctor 已退出，可以关闭此页面。</div>';
+  document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;font-family:sans-serif;color:#555">' + T('BananaDoctor 已退出，可以关闭此页面。', 'BananaDoctor has exited; you can close this page.') + '</div>';
 });
 
 /* ---------- browse buttons ---------- */
@@ -2286,13 +2561,13 @@ $('rpBrowse').addEventListener('click', () => browse('open', 'rpPath', 'img'));
 
 /* ---------- confirmation ---------- */
 function openConfirm({title, sub, html, okText, okClass, checkText, onOk}){
-  $('confirmTitle').textContent = title || '确认操作';
+  $('confirmTitle').textContent = title || T('确认操作', 'Confirm action');
   $('confirmSub').textContent = sub || '';
   $('confirmBody').innerHTML = html || '';
-  $('confirmCheckText').textContent = checkText || '我已确认，明白目标磁盘上的所有数据将被清除且无法恢复';
+  $('confirmCheckText').textContent = checkText || T('我已确认，明白目标磁盘上的所有数据将被清除且无法恢复', 'I understand all data on the target disk will be erased and cannot be recovered');
   $('confirmCheck').checked = false;
   const ok = $('confirmOk');
-  ok.textContent = okText || '确认执行';
+  ok.textContent = okText || T('确认执行', 'Confirm');
   ok.className = 'btn ' + (okClass || 'danger');
   ok.disabled = true;
   CONFIRM_CB = onOk;
@@ -2308,7 +2583,7 @@ $('confirmOk').addEventListener('click', () => {
 });
 
 function diskSummaryRow(label, d){
-  return '<div class="row"><span>' + esc(label) + '</span><b>' + (d ? ('磁盘 ' + d.number + ' · ' + esc(d.model) + ' · ' + fmtSize(d.size)) : '未选择') + '</b></div>';
+  return '<div class="row"><span>' + esc(label) + '</span><b>' + (d ? (T('磁盘 ', 'Disk ') + d.number + ' · ' + esc(d.model) + ' · ' + fmtSize(d.size)) : T('未选择', 'Not selected')) + '</b></div>';
 }
 
 /* ---------- start actions ---------- */
@@ -2316,23 +2591,33 @@ $('rpStart').addEventListener('click', () => {
   const path = $('rpPath').value.trim();
   const d = diskByNo(SEL.rpDst);
   const fmt = $('rpFormat').checked;
-  if (!path){ alert('请先选择原始系统镜像（.img）'); return; }
-  if (!d){ alert('请选择目标卡'); return; }
+  if (!path){ alert(T('请先选择原始系统镜像（.img）', 'Select a raw system image (.img) first')); return; }
+  if (!d){ alert(T('请选择目标卡', 'Select a target card')); return; }
   const info = RAW_INFO;
   const partTxt = info && info.partitions ? info.partitions.map(p => p.name).join(' / ') : 'boot / banana-root-a / banana-root-b';
-  const html =
+  const rowCard = diskSummaryRow(T('目标卡（将被重建分区表）', 'Target card (partition table will be rebuilt)'), d);
+  const html = T(
     '<div class="summary">' +
-    '<div class="row"><span>原始系统镜像</span><b>' + esc(path) + '</b></div>' +
-    '<div class="row"><span>镜像内容</span><b>' + esc(partTxt) + (info ? ' · 系统区 ' + info.payload_mb + ' MB' : '') + '</b></div>' +
-    diskSummaryRow('目标卡（将被重建分区表）', d) + '</div>' +
-    '<div class="big-warn">目标卡（磁盘 ' + d.number + '）的原有分区表将被重建；' +
-      (fmt ? '数据分区将被强制格式化，卡上<b>所有数据将被清空</b>！' : '若卡上没有可用的 exFAT 数据分区，将新建并格式化数据分区，卡上原有数据会被清空！') +
-    '</div>' +
-    '<div>修复将写入引导（idbloader + u-boot）与系统区，重建 GPT 并补建 <b>banana-data</b> 占满剩余容量，写入后逐字节校验引导区；目标卡可直接插回掌机使用。</div>';
+      '<div class="row"><span>原始系统镜像</span><b>' + esc(path) + '</b></div>' +
+      '<div class="row"><span>镜像内容</span><b>' + esc(partTxt) + (info ? ' · 系统区 ' + info.payload_mb + ' MB' : '') + '</b></div>' +
+      rowCard + '</div>' +
+      '<div class="big-warn">目标卡（磁盘 ' + d.number + '）的原有分区表将被重建；' +
+        (fmt ? '数据分区将被强制格式化，卡上<b>所有数据将被清空</b>！' : '若卡上没有可用的 exFAT 数据分区，将新建并格式化数据分区，卡上原有数据会被清空！') +
+      '</div>' +
+      '<div>修复将写入引导（idbloader + u-boot）与系统区，重建 GPT 并补建 <b>banana-data</b> 占满剩余容量，写入后逐字节校验引导区；目标卡可直接插回掌机使用。</div>',
+    '<div class="summary">' +
+      '<div class="row"><span>Raw system image</span><b>' + esc(path) + '</b></div>' +
+      '<div class="row"><span>Image contents</span><b>' + esc(partTxt) + (info ? ' · system area ' + info.payload_mb + ' MB' : '') + '</b></div>' +
+      rowCard + '</div>' +
+      '<div class="big-warn">The partition table of the target card (disk ' + d.number + ') will be rebuilt; ' +
+        (fmt ? 'the data partition will be force-formatted, so <b>all data on the card will be erased</b>!' : 'if the card has no usable exFAT data partition, a new one will be created and formatted, erasing any existing data on the card!') +
+      '</div>' +
+      '<div>The repair writes the bootloader (idbloader + u-boot) and system area, rebuilds the GPT and creates <b>banana-data</b> to fill the remaining capacity, then verifies the boot area byte-for-byte; the card is ready to go back into the handheld.</div>'
+  );
   openConfirm({
-    title: '开始修复系统卡？', sub: d.model + '（磁盘 ' + d.number + '）',
-    html: html, okText: '开始修复',
-    checkText: '我已确认目标卡将被重建分区表，开始修复',
+    title: T('开始修复系统卡？', 'Start repairing the system card?'), sub: T(d.model + '（磁盘 ' + d.number + '）', d.model + ' (disk ' + d.number + ')'),
+    html: html, okText: T('开始修复', 'Start Repair'),
+    checkText: T('我已确认目标卡将被重建分区表，开始修复', 'I confirm the target card partition table will be rebuilt; start the repair'),
     onOk: () => startJob({kind: 'repair', path: path, dst: d.number, format: fmt})
   });
 });
@@ -2340,20 +2625,25 @@ $('rpStart').addEventListener('click', () => {
 $('gfStart').addEventListener('click', () => {
   const d = diskByNo(SEL.gfDst);
   const rep = (GPT_REPORT && GPT_REPORT_DISK === Number(SEL.gfDst)) ? GPT_REPORT : null;
-  if (!d || !rep || !rep.fixable){ alert('当前没有可自动修复的主 GPT 头问题，请先点击“重新检测 GPT”。'); return; }
+  if (!d || !rep || !rep.fixable){ alert(T('当前没有可自动修复的主 GPT 头问题，请先点击“重新检测 GPT”。', 'There is no automatically fixable primary GPT header issue right now; click “Re-check GPT” first.')); return; }
   const p = rep.primary || {};
-  const html =
-    '<div class="summary">' +
-    diskSummaryRow('目标卡', d) +
-    '<div class="row"><span>当前分区表项指针</span><b>LBA ' + esc(p.ent_lba) + '（无效）</b></div>' +
-    '<div class="row"><span>有效分区表位置</span><b>LBA ' + esc(rep.fix_lba) + '（CRC 校验通过）</b></div>' +
-    '<div class="row"><span>写入范围</span><b>仅 LBA 1（主 GPT 头），1 个扇区</b></div>' +
-    '</div>' +
-    '<div>只修正主 GPT 头里的<b>分区表项指针</b>并重算头部 CRC，<b>不修改分区表内容、不格式化、不写入任何分区或数据</b>；写入后立即回读校验。</div>';
+  const rowCard = diskSummaryRow(T('目标卡', 'Target card'), d);
+  const html = T(
+    '<div class="summary">' + rowCard +
+      '<div class="row"><span>当前分区表项指针</span><b>LBA ' + esc(p.ent_lba) + '（无效）</b></div>' +
+      '<div class="row"><span>有效分区表位置</span><b>LBA ' + esc(rep.fix_lba) + '（CRC 校验通过）</b></div>' +
+      '<div class="row"><span>写入范围</span><b>仅 LBA 1（主 GPT 头），1 个扇区</b></div></div>' +
+      '<div>只修正主 GPT 头里的<b>分区表项指针</b>并重算头部 CRC，<b>不修改分区表内容、不格式化、不写入任何分区或数据</b>；写入后立即回读校验。</div>',
+    '<div class="summary">' + rowCard +
+      '<div class="row"><span>Current entry pointer</span><b>LBA ' + esc(p.ent_lba) + ' (invalid)</b></div>' +
+      '<div class="row"><span>Valid array location</span><b>LBA ' + esc(rep.fix_lba) + ' (CRC passes)</b></div>' +
+      '<div class="row"><span>Write scope</span><b>Only LBA 1 (primary GPT header), 1 sector</b></div></div>' +
+      '<div>Changes only the <b>partition entry pointer</b> in the primary GPT header and recomputes the header CRC; <b>does not modify partition contents, does not format, does not write to any partition or data</b>; verifies by reading back immediately.</div>'
+  );
   openConfirm({
-    title: '修复主 GPT 头？', sub: d.model + '（磁盘 ' + d.number + '）',
-    html: html, okText: '修复主 GPT 头', okClass: 'primary',
-    checkText: '我已确认仅写入主 GPT 头（LBA 1）这一个扇区',
+    title: T('修复主 GPT 头？', 'Fix the primary GPT header?'), sub: T(d.model + '（磁盘 ' + d.number + '）', d.model + ' (disk ' + d.number + ')'),
+    html: html, okText: T('修复主 GPT 头', 'Fix Primary GPT Header'), okClass: 'primary',
+    checkText: T('我已确认仅写入主 GPT 头（LBA 1）这一个扇区', 'I confirm only the single LBA 1 sector (primary GPT header) will be written'),
     onOk: () => startJob({kind: 'gptfix', dst: d.number})
   });
 });
@@ -2362,12 +2652,12 @@ async function startJob(payload){
   try {
     const r = await fetch('/api/start', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
     const j = await r.json();
-    if (!j.ok){ alert('无法开始：' + (j.error || '未知错误')); return; }
+    if (!j.ok){ alert(T('无法开始：', 'Cannot start: ') + (j.error || T('未知错误', 'unknown error'))); return; }
     JOB = j.job;
     LAST_LOG_LEN = -1;
     openRunModal();
     pollJob();
-  } catch(e){ alert('请求失败：' + e); }
+  } catch(e){ alert(T('请求失败：', 'Request failed: ') + e); }
 }
 
 /* ---------- run modal ---------- */
@@ -2383,32 +2673,32 @@ function openRunModal(){
   $('runPct').className = 'run-pct';
   $('runBarWrap').className = 'bar';
   $('runLog').innerHTML = '';
-  $('runTitle').textContent = (JOB && JOB.title) || '正在执行';
-  $('runPhase').textContent = '准备中…';
+  $('runTitle').textContent = (JOB && JOB.title) || T('正在执行', 'Running');
+  $('runPhase').textContent = T('准备中…', 'Preparing…');
   $('runPct').textContent = '0%';
   $('runBar').style.width = '0%';
 }
 function renderJob(job){
   if (!job) return;
-  $('runTitle').textContent = job.title || '任务';
+  $('runTitle').textContent = job.title || T('任务', 'Task');
   $('runPhase').textContent = job.phase || '';
   $('runPct').textContent = Math.round(job.percent || 0) + '%';
   $('runBar').style.width = Math.max(0, Math.min(100, job.percent || 0)) + '%';
 
   let sizeTxt = '', speedTxt = '', etaTxt = '';
   if (job.total > 0 && job.state === 'running'){
-    sizeTxt = '已处理 <b>' + fmtSize(job.done) + '</b> / ' + fmtSize(job.total);
+    sizeTxt = T('已处理 ', 'Processed ') + '<b>' + fmtSize(job.done) + '</b> / ' + fmtSize(job.total);
     if (job.speed > 0){
-      speedTxt = '速度 <b>' + fmtSpeed(job.speed) + '</b>';
-      etaTxt = '剩余约 <b>' + fmtEta(job.eta) + '</b>';
+      speedTxt = T('速度 ', 'Speed ') + '<b>' + fmtSpeed(job.speed) + '</b>';
+      etaTxt = T('剩余约 ', 'ETA ') + '<b>' + fmtEta(job.eta) + '</b>';
     }
   } else if (job.total > 0){
-    sizeTxt = '数据量 <b>' + fmtSize(job.total) + '</b>';
+    sizeTxt = T('数据量 ', 'Total ') + '<b>' + fmtSize(job.total) + '</b>';
   }
   $('runSize').innerHTML = sizeTxt;
   $('runSpeed').innerHTML = speedTxt;
   $('runEta').innerHTML = etaTxt;
-  $('runElapsed').innerHTML = '用时 <b>' + fmtEta(job.elapsed) + '</b>';
+  $('runElapsed').innerHTML = T('用时 ', 'Elapsed ') + '<b>' + fmtEta(job.elapsed) + '</b>';
 
   const logEl = $('runLog');
   if (JOB_LOGS_LEN !== (job.logs ? job.logs.length : 0) || LAST_LOG_LEN < 0){
@@ -2416,7 +2706,7 @@ function renderJob(job){
     LAST_LOG_LEN = JOB_LOGS_LEN;
     logEl.innerHTML = (job.logs || []).map(l => {
       const safe = esc(l);
-      return /错误|Error|失败/.test(l) ? '<span class="errline">' + safe + '</span>' : safe;
+      return /错误|Error|失败|failed|Failed|error/.test(l) ? '<span class="errline">' + safe + '</span>' : safe;
     }).join('\n');
     logEl.scrollTop = logEl.scrollHeight;
   }
@@ -2433,12 +2723,15 @@ function renderJob(job){
     if (job.kind === 'gptfix'){
       const r = job.result || {};
       rb.textContent = r.changed
-        ? ('主 GPT 头已修正并校验通过（分区表项指针 LBA ' + r.old_ent_lba + ' → LBA ' + r.new_ent_lba +
-           '），分区与数据未改动；请安全弹出后插回掌机尝试开机。')
-        : '主 GPT 头正常，无需修改（未写入任何数据）。';
+        ? T('主 GPT 头已修正并校验通过（分区表项指针 LBA ' + r.old_ent_lba + ' → LBA ' + r.new_ent_lba + '），分区与数据未改动；请安全弹出后插回掌机尝试开机。',
+            'Primary GPT header fixed and verified (entry pointer LBA ' + r.old_ent_lba + ' → LBA ' + r.new_ent_lba + '); partitions and data are untouched. Safely eject the card, put it back in the handheld and try booting.')
+        : T('主 GPT 头正常，无需修改（未写入任何数据）。',
+            'The primary GPT header is OK; nothing needed changing (no data was written).');
     } else {
-      rb.textContent = '修复完成：引导区已校验，banana-data 已占满剩余容量' +
-        (job.result && job.result.data_preserved ? '（原数据已保留）' : '（空 exFAT）') + '，目标卡可直接插回掌机使用。';
+      rb.textContent = T(
+        '修复完成：引导区已校验，banana-data 已占满剩余容量' + (job.result && job.result.data_preserved ? '（原数据已保留）' : '（空 exFAT）') + '，目标卡可直接插回掌机使用。',
+        'Repair complete: boot area verified, banana-data fills the remaining capacity' + (job.result && job.result.data_preserved ? ' (existing data kept)' : ' (empty exFAT)') + '; the card is ready to go back into the handheld.'
+      );
     }
   } else if (job.state === 'error' || job.state === 'cancelled'){
     const isErr = job.state === 'error';
@@ -2450,9 +2743,9 @@ function renderJob(job){
     $('runCancel').classList.add('hidden');
     const rb = $('runResult');
     rb.className = 'result-banner err';
-    rb.textContent = isErr ? ('失败：' + (job.error || '未知错误'))
-      : (job.kind === 'gptfix' ? '任务已取消，未修改主 GPT 头。'
-                               : '任务已取消。目标卡可能处于未完成状态，请重新执行。');
+    rb.textContent = isErr ? (T('失败：', 'Failed: ') + (job.error || T('未知错误', 'unknown error')))
+      : (job.kind === 'gptfix' ? T('任务已取消，未修改主 GPT 头。', 'Task cancelled; the primary GPT header was not modified.')
+                               : T('任务已取消。目标卡可能处于未完成状态，请重新执行。', 'Task cancelled. The target card may be in an incomplete state; run the repair again.'));
   } else {
     $('runIcon').className = 'dialog-icon run';
     $('runIcon').innerHTML = '<span class="spin">◐</span>';
@@ -2484,7 +2777,7 @@ async function pollJob(){
 
 $('runCancel').addEventListener('click', async () => {
   if (!JOB || JOB.state !== 'running') return;
-  if (!confirm('确定取消当前任务？取消后目标卡可能处于未完成状态，需要重新执行。')) return;
+  if (!confirm(T('确定取消当前任务？取消后目标卡可能处于未完成状态，需要重新执行。', 'Cancel the current task? The target card may be left in an incomplete state and the task will need to be run again.'))) return;
   $('runCancel').disabled = true;
   try { await fetch('/api/job/cancel', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}); } catch(e){}
 });
@@ -2493,8 +2786,51 @@ $('runClose').addEventListener('click', () => {
   loadDisks();
 });
 
+/* ---------- language ---------- */
+function applyStaticLang(){
+  document.documentElement.lang = LANG === 'en' ? 'en' : 'zh-CN';
+  document.title = T('BananaDoctor · 系统卡修复工具', 'BananaDoctor · System Card Repair');
+  document.querySelectorAll('[data-en]').forEach(el => {
+    if (el.dataset.zh === undefined) el.dataset.zh = el.textContent;
+    el.textContent = LANG === 'en' ? el.dataset.en : el.dataset.zh;
+  });
+  document.querySelectorAll('[data-en-html]').forEach(el => {
+    if (el.dataset.zhHtml === undefined) el.dataset.zhHtml = el.innerHTML;
+    el.innerHTML = LANG === 'en' ? el.dataset.enHtml : el.dataset.zhHtml;
+  });
+  document.querySelectorAll('[data-en-ph]').forEach(el => {
+    if (el.dataset.zhPh === undefined) el.dataset.zhPh = el.placeholder;
+    el.placeholder = LANG === 'en' ? el.dataset.enPh : el.dataset.zhPh;
+  });
+  document.querySelectorAll('[data-en-title]').forEach(el => {
+    if (el.dataset.zhTitle === undefined) el.dataset.zhTitle = el.title;
+    el.title = LANG === 'en' ? el.dataset.enTitle : el.dataset.zhTitle;
+  });
+  const lb = $('langBtn'); if (lb) lb.textContent = LANG === 'en' ? '中文' : 'English';
+}
+async function refreshJobView(){
+  try {
+    const r = await fetch('/api/job'); const j = await r.json();
+    if (j.job){ JOB = j.job; if (!$('runModal').classList.contains('hidden')) renderJob(JOB); }
+  } catch(e){}
+}
+$('langBtn').addEventListener('click', async () => {
+  LANG = LANG === 'en' ? 'zh' : 'en';
+  try { localStorage.setItem(LANG_KEY, LANG); } catch(e){}
+  applyStaticLang();
+  setAdminBadge();
+  renderAll();
+  if (RAW_INFO) await fetchRawInfo(); else renderRawInfo(null);
+  if (activeTabId() === 'tab-gptfix' && diskByNo(SEL.gfDst)){ await fetchGptCheck(); }
+  else if (!GPT_REPORT || LANG === 'zh'){ GPT_REPORT = null; GPT_REPORT_DISK = null; $('gfResult').textContent = T('选择目标卡后点击“重新检测 GPT”。', 'Select a target card and click “Re-check GPT”.'); }
+  if (JOB) await refreshJobView();
+  await loadDisks();
+});
+
 /* init */
 (async function(){
+  applyStaticLang();
+  renderRawInfo(null);
   try {
     const r = await fetch('/api/ping'); const j = await r.json();
     $('verLabel').textContent = 'v' + j.version;
